@@ -21,6 +21,20 @@ from transformers.models.llama.configuration_llama import LlamaConfig
 from adamas.models.Adamas import Adamas
 from adamas.utils.controller import InferenceController
 from adamas.utils import rms_norm_forward
+from adamas.npu_backend import (
+    nvtx_push,
+    nvtx_pop,
+    is_npu_available,
+    is_npu_tensor,
+    add_rms_norm_forward_npu,
+    forward_llama_decode_npu,
+    pack_model_weights_npu,
+)
+
+try:
+    import torch_npu
+except ImportError:
+    torch_npu = None
 
 logger = logging.get_logger(__name__)
 
@@ -82,6 +96,7 @@ class LlamaMLP(nn.Module):
         self.up_proj = nn.Linear(self.hidden_size, self.intermediate_size, bias=False)
         self.down_proj = nn.Linear(self.intermediate_size, self.hidden_size, bias=False)
         self.act_fn = ACT2FN[config.hidden_act]
+        self._gate_up_weight = None
 
     def forward(self, x):
         if self.pretraining_tp > 1:
@@ -96,8 +111,24 @@ class LlamaMLP(nn.Module):
             intermediate_states = (self.act_fn(gate_proj) * up_proj).split(slice, dim=2)
             down_proj = [F.linear(intermediate_states[i], down_proj_slices[i]) for i in range(self.pretraining_tp)]
             down_proj = sum(down_proj)
+        elif self._gate_up_weight is not None and torch_npu is not None:
+            if x.shape[1] > 8192:
+                chunks = []
+                for start in range(0, x.shape[1], 8192):
+                    xc = x[:, start : start + 8192, :]
+                    chunks.append(self.down_proj(torch_npu.npu_swiglu(F.linear(xc, self._gate_up_weight), dim=-1)))
+                down_proj = torch.cat(chunks, dim=1)
+            else:
+                down_proj = self.down_proj(torch_npu.npu_swiglu(F.linear(x, self._gate_up_weight), dim=-1))
         else:
-            down_proj = self.down_proj(self.act_fn(self.gate_proj(x)) * self.up_proj(x))
+            if x.shape[1] > 16384:
+                chunks = []
+                for start in range(0, x.shape[1], 16384):
+                    xc = x[:, start : start + 16384, :]
+                    chunks.append(self.down_proj(self.act_fn(self.gate_proj(xc)) * self.up_proj(xc)))
+                down_proj = torch.cat(chunks, dim=1)
+            else:
+                down_proj = self.down_proj(self.act_fn(self.gate_proj(x)) * self.up_proj(x))
 
         return down_proj
 
@@ -136,11 +167,11 @@ class LlamaDecoderLayer(nn.Module):
 
         residual = hidden_states
 
-        torch.cuda.nvtx.range_push("input_norm")
+        nvtx_push("input_norm")
         hidden_states = self.input_layernorm(hidden_states)
-        torch.cuda.nvtx.range_pop()
+        nvtx_pop()
 
-        torch.cuda.nvtx.range_push("LlamaAttention")
+        nvtx_push("LlamaAttention")
         # Self Attention
         hidden_states, self_attn_weights, present_key_value = self.self_attn(
             hidden_states=hidden_states,
@@ -151,18 +182,28 @@ class LlamaDecoderLayer(nn.Module):
             use_cache=use_cache,
             iController=iController,
         )
-        torch.cuda.nvtx.range_pop()
-        hidden_states = residual + hidden_states
+        nvtx_pop()
+        if is_npu_tensor(hidden_states):
+            nvtx_push("norm")
+            hidden_states, residual = add_rms_norm_forward_npu(
+                residual,
+                hidden_states,
+                self.post_attention_layernorm.weight,
+                self.post_attention_layernorm.variance_epsilon,
+            )
+            nvtx_pop()
+        else:
+            hidden_states = residual + hidden_states
 
-        # Fully Connected
-        residual = hidden_states
-        torch.cuda.nvtx.range_push("norm")
-        hidden_states = self.post_attention_layernorm(hidden_states)
-        torch.cuda.nvtx.range_pop()
+            # Fully Connected
+            residual = hidden_states
+            nvtx_push("norm")
+            hidden_states = self.post_attention_layernorm(hidden_states)
+            nvtx_pop()
 
-        torch.cuda.nvtx.range_push("mlp")
+        nvtx_push("mlp")
         hidden_states = self.mlp(hidden_states)
-        torch.cuda.nvtx.range_pop()
+        nvtx_pop()
         
         hidden_states = residual + hidden_states
 
@@ -383,19 +424,21 @@ class LlamaModel(LlamaPreTrainedModel):
         #     past_key_values_length = past_key_values[0][0].shape[2]
         #     seq_length_with_past = seq_length_with_past + past_key_values_length
 
-        if position_ids is None:
-            device = input_ids.device if input_ids is not None else inputs_embeds.device
-            position_ids = torch.arange(
-                past_key_values_length, seq_length + past_key_values_length, dtype=torch.long, device=device
-            )
-            position_ids = position_ids.unsqueeze(0).view(-1, seq_length)
-        else:
-            position_ids = position_ids.view(-1, seq_length).long()
+        is_npu_ctrl = self.iController is not None and getattr(self.iController, "is_npu", False)
+        if not is_npu_ctrl:
+            if position_ids is None:
+                device = input_ids.device if input_ids is not None else inputs_embeds.device
+                position_ids = torch.arange(
+                    past_key_values_length, seq_length + past_key_values_length, dtype=torch.long, device=device
+                )
+                position_ids = position_ids.unsqueeze(0).view(-1, seq_length)
+            else:
+                position_ids = position_ids.view(-1, seq_length).long()
 
-        torch.cuda.nvtx.range_push(f"embed")
+        nvtx_push(f"embed")
         if inputs_embeds is None:
             inputs_embeds = self.embed_tokens(input_ids)
-        torch.cuda.nvtx.range_pop()
+        nvtx_pop()
 
         # Adamas' prefill/decode kernels apply causal masking internally. Do not
         # materialize a dense [seq_len, seq_len] mask for long-context inputs.
@@ -428,6 +471,29 @@ class LlamaModel(LlamaPreTrainedModel):
         # Prepare indices/indptr for newly appended tokens
         assert self.iController is not None, "Please init Adamas Controller first."
         self.iController.prepare_hadamard(seq_length)
+
+        if (
+            is_npu_ctrl
+            and seq_length == 1
+            and batch_size == 1
+            and len(self.iController.kv_cache.indicies) > 1
+            and not output_attentions
+            and not output_hidden_states
+            and not (self.gradient_checkpointing and self.training)
+        ):
+            hidden_states = forward_llama_decode_npu(self, hidden_states)
+            next_cache = (None,) * len(self.layers) if use_cache else None
+            if not return_dict:
+                return tuple(v for v in [hidden_states, next_cache, None, None] if v is not None)
+            return BaseModelOutputWithPast(
+                last_hidden_state=hidden_states,
+                past_key_values=next_cache,
+                hidden_states=None,
+                attentions=None,
+            )
+
+        if is_npu_ctrl:
+            pack_model_weights_npu(self)
 
         # Skip layers by setting infinite budgets
         if self._Adamas_skip_layer > 0:
@@ -467,7 +533,7 @@ class LlamaModel(LlamaPreTrainedModel):
                     None,
                 )
             else:
-                torch.cuda.nvtx.range_push(f"layer={idx}")
+                nvtx_push(f"layer={idx}")
                 layer_outputs = decoder_layer(
                     hidden_states,
                     attention_mask=attention_mask,
@@ -477,7 +543,7 @@ class LlamaModel(LlamaPreTrainedModel):
                     use_cache=use_cache,
                     iController=self.iController,
                 )
-                torch.cuda.nvtx.range_pop()
+                nvtx_pop()
 
             hidden_states = layer_outputs[0]
 
@@ -490,9 +556,9 @@ class LlamaModel(LlamaPreTrainedModel):
         # Configure Adamas Controller
         self.iController.end_forward()
 
-        torch.cuda.nvtx.range_push("lastnorm")
+        nvtx_push("lastnorm")
         hidden_states = self.norm(hidden_states)
-        torch.cuda.nvtx.range_pop()
+        nvtx_pop()
 
         # add hidden states from the last decoder layer
         if output_hidden_states:
@@ -528,13 +594,15 @@ class LlamaForCausalLM(LlamaPreTrainedModel, GenerationMixin):
         max_seq_len: int,
         token_budget: int = 256,
         dtype: torch.dtype = torch.float16,
-        device = torch.device("cuda:0"),
+        device = None,
     ):
         """
         Init function for Adamas. Must be called before forwarding.
         This function allocates all GPU memory for max_seq_len KV-Cache.
         """
         assert self.model.iController is None, "Can't init Adamas Controller twice."
+        if device is None:
+            device = torch.device("npu:0" if is_npu_available() else "cuda:0")
         
         config = self._config
         self.model._Adamas_page_size = page_size
@@ -542,6 +610,9 @@ class LlamaForCausalLM(LlamaPreTrainedModel, GenerationMixin):
         self.model._Adamas_max_page_limit = 1024*1024 # arbitraty large size
         self.model._Adamas_skip_layer = 2
         
+        if torch.device(device).type == "npu":
+            pack_model_weights_npu(self.model)
+
         self.model.iController = InferenceController(
             num_layers=config.num_hidden_layers,
             num_qo_heads=config.num_attention_heads,
@@ -631,7 +702,7 @@ class LlamaForCausalLM(LlamaPreTrainedModel, GenerationMixin):
         return_dict = return_dict if return_dict is not None else self.config.use_return_dict
 
         # decoder outputs consists of (dec_features, layer_state, dec_hidden, dec_attn)
-        torch.cuda.nvtx.range_push("LlamaForCausalLM")
+        nvtx_push("LlamaForCausalLM")
         outputs = self.model(
             input_ids=input_ids,
             attention_mask=attention_mask,
@@ -643,7 +714,7 @@ class LlamaForCausalLM(LlamaPreTrainedModel, GenerationMixin):
             output_hidden_states=output_hidden_states,
             return_dict=return_dict,
         )
-        torch.cuda.nvtx.range_push("lm_head")
+        nvtx_push("lm_head")
         hidden_states = outputs[0]
         if self.pretraining_tp > 1:
             lm_head_slices = self.lm_head.weight.split(self.vocab_size // self.pretraining_tp, dim=0)
@@ -653,8 +724,8 @@ class LlamaForCausalLM(LlamaPreTrainedModel, GenerationMixin):
             logits = self.lm_head(hidden_states)
         logits = logits.float()
 
-        torch.cuda.nvtx.range_pop()
-        torch.cuda.nvtx.range_pop()
+        nvtx_pop()
+        nvtx_pop()
 
         loss = None
         if labels is not None:

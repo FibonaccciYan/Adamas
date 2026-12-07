@@ -1,6 +1,13 @@
 import os
-from datasets import load_dataset
+try:
+    from datasets import load_dataset
+except ImportError:
+    load_dataset = None
 import torch
+try:
+    import torch_npu  # noqa: F401
+except ImportError:
+    pass
 import json
 from transformers import (
     AutoTokenizer,
@@ -34,6 +41,8 @@ def parse_args(args=None):
     parser.add_argument("--chunk_size", type=int, default=None)
     parser.add_argument("--Adamas", action="store_true", help="Enable Adamas Attention")
     parser.add_argument("--thinking", action="store_true", help="Enable Qwen3 thinking mode (only valid when --model is set to Qwen3)")
+    parser.add_argument("--limit", type=int, default=None, help="Optional max samples per task")
+    parser.add_argument("--data_dir", type=str, default="/data/datasets/LongBench", help="Local LongBench jsonl directory")
 
     return parser.parse_args(args)
 
@@ -120,10 +129,9 @@ def get_pred(
             question = prompt[q_pos:]
             prompt = prompt[:q_pos]
 
-        # input = tokenizer(prompt, truncation=False, return_tensors="pt").to(device)
-        input = tokenizer(prompt, truncation=False, return_tensors="pt").to("cuda")
+        input = tokenizer(prompt, truncation=False, return_tensors="pt").to(device)
         q_input = tokenizer(question, truncation=False, return_tensors="pt").to(
-            "cuda"
+            device
         )
         q_input.input_ids = q_input.input_ids[:, 1:]
 
@@ -214,23 +222,34 @@ def get_pred(
 
 def seed_everything(seed):
     torch.manual_seed(seed)
-    torch.cuda.manual_seed(seed)
+    if hasattr(torch, "npu") and torch.npu.is_available():
+        torch.npu.manual_seed(seed)
+        torch.npu.manual_seed_all(seed)
+    elif torch.cuda.is_available():
+        torch.cuda.manual_seed(seed)
+        torch.cuda.manual_seed_all(seed)
+        torch.backends.cudnn.benchmark = False
+        torch.backends.cudnn.deterministic = True
     np.random.seed(seed)
     random.seed(seed)
-    torch.backends.cudnn.benchmark = False
-    torch.backends.cudnn.deterministic = True
-    torch.cuda.manual_seed_all(seed)
 
 
-def load_model_and_tokenizer(path, model_name, args):
+def load_model_and_tokenizer(path, model_name, args, device=None):
     if 'llama' in model_name.lower() or 'longchat' in model_name.lower():
         from evaluation.llama import enable_tuple_kv_cache_for_llama
         enable_tuple_kv_cache_for_llama()
-        
+
+    use_npu = hasattr(torch, "npu") and torch.npu.is_available()
+    attn_impl = "sdpa" if use_npu else "flash_attention_2"
     tokenizer = AutoTokenizer.from_pretrained(path, trust_remote_code=True)
-    model = AutoModelForCausalLM.from_pretrained(
-        path, trust_remote_code=True, torch_dtype=torch.bfloat16, device_map="auto", attn_implementation="flash_attention_2"
-    )
+    if use_npu:
+        model = AutoModelForCausalLM.from_pretrained(
+            path, trust_remote_code=True, torch_dtype=torch.bfloat16, attn_implementation=attn_impl
+        ).to(device if device is not None else torch.device("npu:0"))
+    else:
+        model = AutoModelForCausalLM.from_pretrained(
+            path, trust_remote_code=True, torch_dtype=torch.bfloat16, device_map="auto", attn_implementation=attn_impl
+        )
     model = model.eval()
 
     if args.Adamas:
@@ -244,11 +263,16 @@ if __name__ == "__main__":
     args = parse_args()
     model2path = json.load(open("config/model2path.json", "r"))
     model2maxlen = json.load(open("config/model2maxlen.json", "r"))
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    if hasattr(torch, "npu") and torch.npu.is_available():
+        device = torch.device("npu:0")
+    elif torch.cuda.is_available():
+        device = torch.device("cuda")
+    else:
+        device = torch.device("cpu")
     model_name = args.model
     # define your model
     model, tokenizer = load_model_and_tokenizer(
-        model2path[model_name], model_name, args
+        model2path[model_name], model_name, args, device=device
     )
     max_length = model2maxlen[model_name]
     if args.e:
@@ -279,7 +303,14 @@ if __name__ == "__main__":
         os.makedirs("pred_e")
     for dataset in datasets:
         if args.e:
-            data = load_dataset("THUDM/LongBench", f"{dataset}_e", split="test")
+            local_file = os.path.join(args.data_dir, f"{dataset}_e.jsonl")
+            if os.path.exists(local_file):
+                with open(local_file, "r", encoding="utf-8") as _f:
+                    data = [json.loads(line) for line in _f if line.strip()]
+            else:
+                data = load_dataset("THUDM/LongBench", f"{dataset}_e", split="test")
+            if args.limit is not None:
+                data = list(data)[:args.limit]
             if not os.path.exists(f"pred_e/{model_name}"):
                 os.makedirs(f"pred_e/{model_name}")
             out_path = f"pred_e/{model_name}/{dataset}.jsonl"
@@ -288,7 +319,14 @@ if __name__ == "__main__":
             else:
                 out_path = f"pred_e/{model_name}/{dataset}-full.jsonl"
         else:
-            data = load_dataset("THUDM/LongBench", dataset, split="test")
+            local_file = os.path.join(args.data_dir, f"{dataset}.jsonl")
+            if os.path.exists(local_file):
+                with open(local_file, "r", encoding="utf-8") as _f:
+                    data = [json.loads(line) for line in _f if line.strip()]
+            else:
+                data = load_dataset("THUDM/LongBench", dataset, split="test")
+            if args.limit is not None:
+                data = list(data)[:args.limit]
             if not os.path.exists(f"pred/{model_name}"):
                 os.makedirs(f"pred/{model_name}")
             if args.Adamas:

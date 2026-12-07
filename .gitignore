@@ -231,3 +231,6 @@ scripts/plot_*.py
 
 scripts/ruler_streamingllm.sh
 evaluation/streamingllm_attention.py
+# AscendC compiled shared libraries
+adamas/csrc/*.so
+adamas/csrc/*.o

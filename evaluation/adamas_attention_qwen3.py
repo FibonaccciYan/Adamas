@@ -450,27 +450,45 @@ def adamas_forward_4_51_0(
     else:
         ################### CORE ADAMAS LOGIC ###################
 
-        thresholds_q = torch.tensor([-1.35, 0, 1.35], device=query_states.device)
-        thresholds_k = torch.tensor([-2.26, 0, 2.26], device=key_states.device)
-        query_code = torch.bucketize(faster_hadamard_transform.hadamard_transform(query_states, inplace=False), thresholds_q, out_int32=True)
-        key_code   = torch.bucketize(hadamard_states, thresholds_k, out_int32=True)
+        # Exact 0.0-error Thermometer Cube BMM for Manhattan distance between 2-bit codes:
+        # <v(a), v(b)> = 3 - 2*|a - b|, so distances = (3*D - dot) / 2 is mathematically identical.
+        from adamas.npu_backend import encode_thermometer
+        from evaluation.adamas_cache import AdamasDynamicCache as _AdamasCache
 
-        token_budget = min(self.token_budget, key_code.shape[-2])
+        h_q = faster_hadamard_transform.hadamard_transform(query_states, inplace=False)
+        q_therm = encode_thermometer(h_q, (-1.35, 0.0, 1.35), query_states.dtype)
+        if (
+            isinstance(past_key_value, _AdamasCache)
+            and self.layer_idx < len(past_key_value.therm_k_cache)
+        ):
+            k_therm = past_key_value.therm_k_cache[self.layer_idx]
+            if k_therm is None or k_therm.shape[-2] != hadamard_states.shape[-2]:
+                k_therm = encode_thermometer(hadamard_states, (-2.26, 0.0, 2.26), query_states.dtype)
+                past_key_value.therm_k_cache[self.layer_idx] = k_therm
+        else:
+            k_therm = encode_thermometer(hadamard_states, (-2.26, 0.0, 2.26), query_states.dtype)
+
+        bsz_cur, q_len_cur = input_shape[0], input_shape[1]
+        num_kv_heads = hadamard_states.shape[1]
+        kv_len = hadamard_states.shape[-2]
+        token_budget = min(self.token_budget, kv_len)
+        therm_dim = self.head_dim * 3
+
+        # Compute exact dot products via batched Cube GEMM:
+        # q_bmm: [B*H_kv, G*q_len, 3*D], k_bmm: [B*H_kv, 3*D, kv_len]
+        q_bmm = q_therm.view(bsz_cur * num_kv_heads, self.num_key_value_groups * q_len_cur, therm_dim)
+        k_bmm = k_therm.reshape(bsz_cur * num_kv_heads, kv_len, therm_dim).transpose(1, 2)
+        dots = torch.bmm(q_bmm, k_bmm).view(bsz_cur, num_kv_heads, self.num_key_value_groups, q_len_cur, kv_len)
+        distances = (float(therm_dim) - dots.float()) * 0.5
         if self.num_key_value_groups > 1:
-            query_code_grouped = query_code.view(
-                input_shape[0], -1, self.num_key_value_groups, input_shape[1], self.head_dim
-            )
-            distances = (query_code_grouped[:, :, :, :, None, :] - key_code[:, :, None, None, :, :]).abs().sum(dim=-1)
             group_distances = distances.min(dim=2).values
             _, group_topk_indices = group_distances.topk(k=token_budget, dim=-1, largest=False)
             topk_indices = group_topk_indices.repeat_interleave(self.num_key_value_groups, dim=1)
         else:
-            distances = (query_code[:, :, :, None, :] - key_code[:, :, None, :, :]).abs().sum(dim=-1)
-            _, topk_indices = distances.topk(k=token_budget, dim=-1, largest=False)
+            _, topk_indices = distances.squeeze(2).topk(k=token_budget, dim=-1, largest=False)
 
         key_states = repeat_kv(key_states, self.num_key_value_groups)
         value_states = repeat_kv(value_states, self.num_key_value_groups)
-        hadamard_states = repeat_kv(hadamard_states, self.num_key_value_groups)
 
         attn_weights = torch.matmul(query_states, key_states.transpose(2, 3)) * self.scaling
 

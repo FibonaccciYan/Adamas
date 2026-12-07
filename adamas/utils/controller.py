@@ -5,6 +5,14 @@ from adamas.utils.utils import TensorLayout
 import torch
 
 class InferenceController:
+    def __new__(cls, *args, **kwargs):
+        device = kwargs.get("device", args[8] if len(args) > 8 else None)
+        dev_type = torch.device(device).type if device is not None else "cpu"
+        if dev_type == "npu":
+            from adamas.npu_backend import NpuInferenceController
+            return NpuInferenceController(*args, **kwargs)
+        return super().__new__(cls)
+
     def __init__(
         self,
         num_layers,

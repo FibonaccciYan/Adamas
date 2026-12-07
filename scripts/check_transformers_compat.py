@@ -5,6 +5,10 @@ import gc
 from types import SimpleNamespace
 
 import torch
+try:
+    import torch_npu  # noqa: F401
+except ImportError:
+    pass
 import transformers
 from transformers import AutoConfig, AutoModelForCausalLM, AutoTokenizer
 
@@ -85,7 +89,10 @@ def check(path, args):
         print("Adamas:", tokenizer.batch_decode(sparse_tokens, skip_special_tokens=True), flush=True)
     del model
     gc.collect()
-    torch.cuda.empty_cache()
+    if hasattr(torch, 'npu') and torch.npu.is_available():
+        torch.npu.empty_cache()
+    elif torch.cuda.is_available():
+        torch.cuda.empty_cache()
 
 
 def main():

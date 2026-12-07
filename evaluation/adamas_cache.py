@@ -17,6 +17,7 @@ class AdamasDynamicCache(Cache):
         self.key_cache: List[torch.Tensor] = []
         self.value_cache: List[torch.Tensor] = []
         self.hadamard_cache: List[torch.Tensor] = []
+        self.therm_k_cache: List[Optional[torch.Tensor]] = []
         self._seen_tokens = 0  # Used in `generate` to keep tally of how many tokens the cache has seen
 
     def __getitem__(self, layer_idx: int) -> List[Tuple[torch.Tensor]]:
@@ -79,10 +80,15 @@ class AdamasDynamicCache(Cache):
             self.key_cache.append(key_states)
             self.value_cache.append(value_states)
             self.hadamard_cache.append(hadamard_states)
+            self.therm_k_cache.append(None)
         else:
             self.key_cache[layer_idx] = torch.cat([self.key_cache[layer_idx], key_states], dim=-2)
             self.value_cache[layer_idx] = torch.cat([self.value_cache[layer_idx], value_states], dim=-2)
             self.hadamard_cache[layer_idx] = torch.cat([self.hadamard_cache[layer_idx], hadamard_states], dim=-2)
+            if self.therm_k_cache[layer_idx] is not None and hadamard_states is not None:
+                from adamas.npu_backend import encode_thermometer
+                new_t = encode_thermometer(hadamard_states, (-2.26, 0.0, 2.26), hadamard_states.dtype)
+                self.therm_k_cache[layer_idx] = torch.cat([self.therm_k_cache[layer_idx], new_t], dim=-2)
 
         return self.key_cache[layer_idx], self.value_cache[layer_idx], self.hadamard_cache[layer_idx] 
 
@@ -135,6 +141,8 @@ class AdamasDynamicCache(Cache):
             self.key_cache[idx] = self.key_cache[idx][..., :max_length, :]
             self.value_cache[idx] = self.value_cache[idx][..., :max_length, :]
             self.hadamard_cache[idx] = self.hadamard_cache[idx][..., :max_length, :]
+            if idx < len(self.therm_k_cache) and self.therm_k_cache[idx] is not None:
+                self.therm_k_cache[idx] = self.therm_k_cache[idx][..., :max_length, :]
 
     def batch_split(self, full_batch_size: int, split_size: int) -> List["AdamasDynamicCache"]:
         """Split the current instance into a list of `HadamardDynamicCache` by the batch size. This will be used by
@@ -174,6 +182,8 @@ class AdamasDynamicCache(Cache):
             self.key_cache[layer_idx] = self.key_cache[layer_idx][indices, ...]
             self.value_cache[layer_idx] = self.value_cache[layer_idx][indices, ...]
             self.hadamard_cache[layer_idx] = self.hadamard_cache[layer_idx][indices, ...]
+            if layer_idx < len(self.therm_k_cache) and self.therm_k_cache[layer_idx] is not None:
+                self.therm_k_cache[layer_idx] = self.therm_k_cache[layer_idx][indices, ...]
 
     def reorder_cache(self, beam_idx: torch.LongTensor):
         self.batch_select_indices(beam_idx)

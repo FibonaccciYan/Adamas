@@ -1,7 +1,10 @@
 import torch
 from typing import Optional
 
-import adamas._kernels as _kernels
+try:
+    import adamas._kernels as _kernels
+except ImportError:
+    _kernels = None
 from adamas.utils.utils import TensorLayout
 
 def _check_kv_layout(kv_layout: str):
