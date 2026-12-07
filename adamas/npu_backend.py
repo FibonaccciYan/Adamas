@@ -99,6 +99,10 @@ def _get_ascendc_lib():
             [ctypes.c_void_p] * 12 + [ctypes.c_uint32] * 6 + [ctypes.c_float]
         )
         lib.launch_adamas_sparse_sublayer_ex.restype = None
+        lib.launch_adamas_sparse_sublayer_qk.argtypes = (
+            [ctypes.c_void_p] * 13 + [ctypes.c_uint32] * 6 + [ctypes.c_float] * 2
+        )
+        lib.launch_adamas_sparse_sublayer_qk.restype = None
         lib.launch_adamas_append_kcode.argtypes = [ctypes.c_void_p] * 5 + [ctypes.c_uint32]
         lib.launch_adamas_append_kcode.restype = None
         lib.launch_adamas_append_kcode_ex.argtypes = [ctypes.c_void_p] * 5 + [ctypes.c_uint32] * 2
@@ -113,6 +117,10 @@ def _get_ascendc_lib():
             [ctypes.c_int32] + [ctypes.c_void_p] * 11 + [ctypes.c_uint32] * 6 + [ctypes.c_float]
         )
         bridge.pta_launch_adamas_sparse_sublayer_ex.restype = None
+        bridge.pta_launch_adamas_sparse_sublayer_qk.argtypes = (
+            [ctypes.c_int32] + [ctypes.c_void_p] * 12 + [ctypes.c_uint32] * 6 + [ctypes.c_float] * 2
+        )
+        bridge.pta_launch_adamas_sparse_sublayer_qk.restype = None
         bridge.pta_launch_adamas_append_kcode.argtypes = (
             [ctypes.c_int32] + [ctypes.c_void_p] * 4 + [ctypes.c_uint32]
         )
@@ -340,6 +348,15 @@ def pack_model_weights_npu(llama_model) -> None:
         else:
             attn._qkv_weight = None
             attn._qkv_weight_t = None
+
+        if getattr(attn, "q_norm", None) is not None and getattr(attn, "k_norm", None) is not None:
+            attn._qk_norm_weight = torch.cat(
+                [attn.q_norm.weight.data, attn.k_norm.weight.data], dim=0
+            ).contiguous()
+            attn._qk_norm_eps = float(attn.q_norm.variance_epsilon)
+        else:
+            attn._qk_norm_weight = None
+            attn._qk_norm_eps = 1e-6
 
         mlp = layer.mlp
         if (
@@ -826,8 +843,176 @@ def decode_sparse_attn_npu(
 
 
 # ---------------------------------------------------------------------------
-# Full 32-Layer Static Decode Body & torch.npu.NPUGraph Capture/Replay Runner
+# Full Model Prefill & Static Decode Body (Llama-3.1 32L & Qwen3 36L)
 # ---------------------------------------------------------------------------
+
+def _get_layer_rope_params(attn_module) -> Tuple[float, float]:
+    rope_scale = float(getattr(attn_module, "rope_scale", 1.0))
+    if hasattr(attn_module, "rope_theta"):
+        rope_theta = float(attn_module.rope_theta)
+    else:
+        cfg = getattr(attn_module, "config", None)
+        rope_theta = float(getattr(cfg, "rope_theta", 10000.0))
+    return rope_scale, rope_theta
+
+
+def forward_model_prefill_npu(
+    base_model,
+    inputs_embeds: torch.Tensor,
+) -> torch.Tensor:
+    """Chunked low-HBM full-model prefill on Ascend 910B2 (supports Llama & Qwen3 up to 128K)."""
+    ctl: NpuInferenceController = base_model.iController
+    pack_model_weights_npu(base_model)
+
+    bsz, q_len, _ = inputs_embeds.shape
+    assert bsz == 1, "Adamas NPU prefill currently expects batch_size == 1"
+
+    ctl.prepare_hadamard(q_len)
+    end = ctl.kv_cache.seqlen
+    past_len = end - q_len
+    if q_len == 1 and past_len > 0:
+        return forward_llama_decode_npu(base_model, inputs_embeds)
+
+    ctl.set_page_budget(base_model._Adamas_max_page_limit)
+    if q_len > 1:
+        ctl.begin_forward(q_len)
+    num_layers = len(base_model.layers)
+    num_qo = ctl.num_qo_heads
+    num_kv = ctl.num_kv_heads
+    head_dim = ctl.head_dim
+    qo_dim = num_qo * head_dim
+    kv_dim = num_kv * head_dim
+    scale = 1.0 / math.sqrt(head_dim)
+
+    first_attn = base_model.layers[0].self_attn
+    rope_scale, rope_theta = _get_layer_rope_params(first_attn)
+    cos_all, sin_all = _get_rope_cos_sin(
+        end, head_dim, rope_scale, rope_theta, ctl.dtype, ctl.device
+    )
+
+    residual = inputs_embeds
+    h = rms_norm_forward_npu(
+        inputs_embeds,
+        base_model.layers[0].input_layernorm.weight,
+        base_model.layers[0].input_layernorm.variance_epsilon,
+    )
+
+    qkv_chunk = 16384
+    mlp_chunk = 8192
+
+    for idx, layer in enumerate(base_model.layers):
+        if idx == base_model._Adamas_skip_layer:
+            ctl.end_forward()
+            ctl.set_page_budget(base_model._Adamas_page_budget)
+            if q_len > 1:
+                ctl.begin_forward(q_len, updateTensor=False)
+
+        attn = layer.self_attn
+        qkv_w = getattr(attn, "_qkv_weight", None)
+        has_qkn = getattr(attn, "q_norm", None) is not None and getattr(attn, "k_norm", None) is not None
+        kcode_layer = ctl.kcode_cache[idx]
+
+        q_bnsd = torch.empty((1, num_qo, q_len, head_dim), dtype=ctl.dtype, device=ctl.device)
+        for cs in range(0, q_len, qkv_chunk):
+            ce = min(cs + qkv_chunk, q_len)
+            clen = ce - cs
+            hc = h[:, cs:ce, :]
+            if qkv_w is not None:
+                qkvc = F.linear(hc, qkv_w)
+                qc = qkvc[:, :, :qo_dim].view(1, clen, num_qo, head_dim)
+                kc = qkvc[:, :, qo_dim : qo_dim + kv_dim].view(1, clen, num_kv, head_dim)
+                vc = qkvc[:, :, qo_dim + kv_dim :].view(1, clen, num_kv, head_dim)
+            else:
+                qc = attn.q_proj(hc).view(1, clen, num_qo, head_dim)
+                kc = attn.k_proj(hc).view(1, clen, num_kv, head_dim)
+                vc = attn.v_proj(hc).view(1, clen, num_kv, head_dim)
+
+            if has_qkn:
+                qc = rms_norm_forward_npu(qc, attn.q_norm.weight, attn.q_norm.variance_epsilon)
+                kc = rms_norm_forward_npu(kc, attn.k_norm.weight, attn.k_norm.variance_epsilon)
+
+            cos_c = cos_all[past_len + cs : past_len + ce].view(1, clen, 1, head_dim)
+            sin_c = sin_all[past_len + cs : past_len + ce].view(1, clen, 1, head_dim)
+            q_rot_c = torch_npu.npu_rotary_mul(qc, cos_c, sin_c)
+            k_rot_c = torch_npu.npu_rotary_mul(kc, cos_c, sin_c)
+
+            q_bnsd[0, :, cs:ce, :].copy_(q_rot_c[0].transpose(0, 1))
+            ctl.kv_buf[idx, 0, :num_kv, past_len + cs : past_len + ce, :].copy_(k_rot_c[0].transpose(0, 1))
+            ctl.kv_buf[idx, 0, num_kv:, past_len + cs : past_len + ce, :].copy_(vc[0].transpose(0, 1))
+
+            if kcode_layer is not None:
+                hk_c = torch.matmul(k_rot_c.squeeze(0), ctl._hadamard_mat)
+                _write_kcode_range_npu(hk_c, kcode_layer, past_len + cs, past_len + ce, ctl.THRESHOLDS_K)
+
+        k_bnsd = ctl.kv_buf[idx, 0, :num_kv, :end, :].unsqueeze(0).contiguous()
+        v_bnsd = ctl.kv_buf[idx, 0, num_kv:, :end, :].unsqueeze(0).contiguous()
+        if q_len > 1:
+            attn_bnsd = torch_npu.npu_prompt_flash_attention(
+                q_bnsd,
+                k_bnsd,
+                v_bnsd,
+                num_heads=num_qo,
+                num_key_value_heads=num_kv,
+                scale_value=scale,
+                input_layout="BNSD",
+                atten_mask=ctl._causal_mask_2k,
+                sparse_mode=2,
+            )
+        else:
+            attn_bnsd = F.scaled_dot_product_attention(
+                q_bnsd, k_bnsd, v_bnsd, is_causal=False, enable_gqa=True
+            )
+        del q_bnsd, k_bnsd, v_bnsd
+        attn_out = attn_bnsd.transpose(1, 2).contiguous().view(1, q_len, qo_dim)
+        del attn_bnsd
+
+        if q_len <= qkv_chunk:
+            attn_proj = attn.o_proj(attn_out)
+        else:
+            attn_proj = torch.empty_like(h)
+            for cs in range(0, q_len, qkv_chunk):
+                ce = min(cs + qkv_chunk, q_len)
+                attn_proj[:, cs:ce, :] = attn.o_proj(attn_out[:, cs:ce, :])
+        del attn_out
+
+        h, residual = add_rms_norm_forward_npu(
+            residual,
+            attn_proj,
+            layer.post_attention_layernorm.weight,
+            layer.post_attention_layernorm.variance_epsilon,
+        )
+        del attn_proj
+
+        mlp = layer.mlp
+        gu_w = getattr(mlp, "_gate_up_weight", None)
+        if gu_w is not None:
+            if q_len <= mlp_chunk:
+                mlp_out = mlp.down_proj(torch_npu.npu_swiglu(F.linear(h, gu_w), dim=-1))
+            else:
+                mlp_out = torch.empty_like(h)
+                for cs in range(0, q_len, mlp_chunk):
+                    ce = min(cs + mlp_chunk, q_len)
+                    mlp_out[:, cs:ce, :] = mlp.down_proj(
+                        torch_npu.npu_swiglu(F.linear(h[:, cs:ce, :], gu_w), dim=-1)
+                    )
+        else:
+            mlp_out = mlp(h)
+
+        if idx + 1 < num_layers:
+            next_norm = base_model.layers[idx + 1].input_layernorm
+            h, residual = add_rms_norm_forward_npu(
+                residual, mlp_out, next_norm.weight, next_norm.variance_epsilon
+            )
+        else:
+            h, _ = add_rms_norm_forward_npu(
+                residual, mlp_out, base_model.norm.weight, base_model.norm.variance_epsilon
+            )
+        del mlp_out
+
+    ctl._graph_state_dirty = True
+    ctl.end_forward()
+    return h
+
 
 def _execute_full_model_decode_body(
     llama_model,
@@ -836,7 +1021,7 @@ def _execute_full_model_decode_body(
     use_sparse: bool,
     sparse_budget: int,
 ) -> torch.Tensor:
-    """Static-shape 32-layer decode forward pass (zero dynamic shapes, NPUGraph-safe)."""
+    """Static-shape full-model decode forward pass (zero dynamic shapes, NPUGraph-safe)."""
     num_layers = len(llama_model.layers)
     num_qo = ctl.num_qo_heads
     num_kv = ctl.num_kv_heads
@@ -850,8 +1035,9 @@ def _execute_full_model_decode_body(
     torch_npu.scatter_update_(ctl.full_atten_mask_2d, ctl.static_pos, ctl._zero_i8_1x1, axis=1)
 
     first_attn = llama_model.layers[0].self_attn
+    rope_scale, rope_theta = _get_layer_rope_params(first_attn)
     cos_all, sin_all = _get_rope_cos_sin(
-        ctl.alloc_seq_len, head_dim, first_attn.rope_scale, first_attn.rope_theta, ctl.dtype, ctl.device
+        ctl.alloc_seq_len, head_dim, rope_scale, rope_theta, ctl.dtype, ctl.device
     )
     cos_step = torch.index_select(cos_all, 0, ctl.static_pos).view(1, 1, 1, head_dim)
     sin_step = torch.index_select(sin_all, 0, ctl.static_pos).view(1, 1, 1, head_dim)
@@ -865,17 +1051,20 @@ def _execute_full_model_decode_body(
     dev_idx = int(ctl.device.index or 0)
     is_bf16 = 1 if ctl.dtype == torch.bfloat16 else 0
 
-    # 2. 32-layer transformer loop
+    # 2. 32/36-layer transformer loop
     for idx, layer in enumerate(llama_model.layers):
         attn = layer.self_attn
         qkv_w = getattr(attn, "_qkv_weight", None)
         qkv_w_t = getattr(attn, "_qkv_weight_t", None)
+        qkn_w = getattr(attn, "_qk_norm_weight", None)
+        qkn_ptr = qkn_w.data_ptr() if qkn_w is not None else 0
+        qkn_eps = getattr(attn, "_qk_norm_eps", 1e-6)
         kcode_layer = ctl.kcode_cache[idx]
         layer_sparse = use_sparse and (idx >= llama_model._Adamas_skip_layer) and (kcode_layer is not None)
 
         if layer_sparse and asc_fast and qkv_w_t is not None:
             torch.matmul(h, qkv_w_t, out=ctl._qkv_buf)
-            ctl._pta_bridge.pta_launch_adamas_sparse_sublayer_ex(
+            ctl._pta_bridge.pta_launch_adamas_sparse_sublayer_qk(
                 dev_idx,
                 ctl._qkv_buf.data_ptr(),
                 cos_step.data_ptr(),
@@ -888,6 +1077,7 @@ def _execute_full_model_decode_body(
                 ctl._cand_d_buf.data_ptr(),
                 ctl._cand_i_buf.data_ptr(),
                 ctl._attn_out_buf.data_ptr(),
+                qkn_ptr,
                 ctl.alloc_seq_len,
                 ctl.max_tiles,
                 sparse_budget,
@@ -895,6 +1085,7 @@ def _execute_full_model_decode_body(
                 0,
                 is_bf16,
                 scale,
+                qkn_eps,
             )
             attn_out = ctl._attn_out_buf
         else:
@@ -907,6 +1098,15 @@ def _execute_full_model_decode_body(
                 k_proj = attn.k_proj(h).view(1, 1, num_kv, head_dim)
                 v_new = attn.v_proj(h).view(num_kv, head_dim)
                 qk_in = torch.cat([q_proj, k_proj], dim=2)
+
+            if getattr(attn, "q_norm", None) is not None and getattr(attn, "k_norm", None) is not None:
+                q_part = rms_norm_forward_npu(
+                    qk_in[:, :, :num_qo, :], attn.q_norm.weight, attn.q_norm.variance_epsilon
+                )
+                k_part = rms_norm_forward_npu(
+                    qk_in[:, :, num_qo:, :], attn.k_norm.weight, attn.k_norm.variance_epsilon
+                )
+                qk_in = torch.cat([q_part, k_part], dim=2)
 
             qk_rot = torch_npu.npu_rotary_mul(qk_in, cos_step, sin_step).view(qk_heads, head_dim)
             q_rot = qk_rot[:num_qo]
@@ -1012,8 +1212,9 @@ def forward_llama_decode_npu(
     pack_model_weights_npu(llama_model)
 
     first_attn = llama_model.layers[0].self_attn
+    rope_scale, rope_theta = _get_layer_rope_params(first_attn)
     _get_rope_cos_sin(
-        ctl.alloc_seq_len, ctl.head_dim, first_attn.rope_scale, first_attn.rope_theta, ctl.dtype, ctl.device
+        ctl.alloc_seq_len, ctl.head_dim, rope_scale, rope_theta, ctl.dtype, ctl.device
     )
 
     seqlen = ctl.kv_cache.seqlen

@@ -53,12 +53,19 @@ def seed_everything(seed: int = 42):
     random.seed(seed)
 
 
-def build_chat(tokenizer, prompt: str, model_name: str) -> str:
+def build_chat(tokenizer, prompt: str, model_name: str, enable_thinking: bool = False) -> str:
     if "llama-3.1" in model_name.lower() or "meta-llama-3.1" in model_name.lower():
         prompt = tokenizer.apply_chat_template(
             [{"role": "user", "content": prompt}],
             tokenize=False,
             add_generation_prompt=True,
+        )
+    elif "qwen3" in model_name.lower():
+        prompt = tokenizer.apply_chat_template(
+            [{"role": "user", "content": prompt}],
+            tokenize=False,
+            add_generation_prompt=True,
+            enable_thinking=enable_thinking,
         )
     return prompt
 
@@ -71,6 +78,7 @@ def prepare_longbench_inputs(
     dataset: str,
     model_name: str,
     device: torch.device,
+    enable_thinking: bool = False,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """Exact prompt formatting, middle truncation, chat template, and question split from pred.py."""
     prompt = prompt_format.format(**json_obj)
@@ -81,7 +89,9 @@ def prepare_longbench_inputs(
             tokenized_prompt[-half:], skip_special_tokens=True
         )
 
-    if dataset not in ["trec", "triviaqa", "samsum", "lsht", "lcc", "repobench-p"]:
+    if "qwen3" in model_name.lower():
+        prompt = build_chat(tokenizer, prompt, model_name, enable_thinking=enable_thinking)
+    elif dataset not in ["trec", "triviaqa", "samsum", "lsht", "lcc", "repobench-p"]:
         prompt = build_chat(tokenizer, prompt, model_name)
 
     if dataset in ["qasper", "hotpotqa"]:
@@ -106,10 +116,10 @@ def prepare_longbench_inputs(
 
 
 class MultiBudgetNpuRunner:
-    """Shared-prefill + M=B static NPUGraph decode runner for HuggingFace LlamaForCausalLM (BF16)."""
+    """Shared-prefill + M=B static NPUGraph decode runner for HuggingFace Llama/Qwen3 CausalLM (BF16)."""
 
     PREFILL_MAX_TILES = 260   # up to 66,560 tokens for prefill + Full decode
-    TAIL_TILES_PER_CFG = 4    # up to 1,024 decode tokens per sparse budget
+    TAIL_TILES_PER_CFG = 9    # up to 2,304 decode tokens per sparse budget (covers both non-thinking & thinking modes)
 
     def __init__(
         self,
@@ -245,6 +255,10 @@ class MultiBudgetNpuRunner:
             k = qkv[:, :, qo_dim : qo_dim + kv_dim].view(1, prompt_len, nh_kv, self.head_dim)
             v = qkv[:, :, qo_dim + kv_dim :].view(1, prompt_len, nh_kv, self.head_dim)
 
+            if getattr(attn, "q_norm", None) is not None and getattr(attn, "k_norm", None) is not None:
+                q = rms_norm_forward_npu(q, attn.q_norm.weight, attn.q_norm.variance_epsilon)
+                k = rms_norm_forward_npu(k, attn.k_norm.weight, attn.k_norm.variance_epsilon)
+
             q_rot = torch_npu.npu_rotary_mul(q, cos_p, sin_p)
             k_rot = torch_npu.npu_rotary_mul(k, cos_p, sin_p)
 
@@ -361,6 +375,14 @@ class MultiBudgetNpuRunner:
                 # Dense skip layers (0 & 1): rotate all B streams together, scatter KV, run IFA per stream
                 qk_all = self.qkv_m_buf[:, :, : qo_dim + kv_dim].view(self.num_cfgs, 1, qk_heads, head_dim)
                 v_all = self.qkv_m_buf[:, :, qo_dim + kv_dim :].view(self.num_cfgs, num_kv, head_dim)
+                if getattr(attn, "q_norm", None) is not None and getattr(attn, "k_norm", None) is not None:
+                    q_part = rms_norm_forward_npu(
+                        qk_all[:, :, :num_qo, :], attn.q_norm.weight, attn.q_norm.variance_epsilon
+                    )
+                    k_part = rms_norm_forward_npu(
+                        qk_all[:, :, num_qo:, :], attn.k_norm.weight, attn.k_norm.variance_epsilon
+                    )
+                    qk_all = torch.cat([q_part, k_part], dim=2)
                 qk_rot_all = torch_npu.npu_rotary_mul(qk_all, cos_step, sin_step).view(
                     self.num_cfgs, qk_heads, head_dim
                 )
@@ -390,6 +412,14 @@ class MultiBudgetNpuRunner:
                 qkv0 = self.qkv_m_buf[0:1]
                 qk0 = qkv0[:, :, : qo_dim + kv_dim].view(1, 1, qk_heads, head_dim)
                 v0 = qkv0[:, :, qo_dim + kv_dim :].view(num_kv, head_dim)
+                if getattr(attn, "q_norm", None) is not None and getattr(attn, "k_norm", None) is not None:
+                    q0_part = rms_norm_forward_npu(
+                        qk0[:, :, :num_qo, :], attn.q_norm.weight, attn.q_norm.variance_epsilon
+                    )
+                    k0_part = rms_norm_forward_npu(
+                        qk0[:, :, num_qo:, :], attn.k_norm.weight, attn.k_norm.variance_epsilon
+                    )
+                    qk0 = torch.cat([q0_part, k0_part], dim=2)
                 qk_rot0 = torch_npu.npu_rotary_mul(qk0, cos_step, sin_step).view(qk_heads, head_dim)
                 q_rot0 = qk_rot0[:num_qo]
                 k_rot0 = qk_rot0[num_qo:]
@@ -408,11 +438,14 @@ class MultiBudgetNpuRunner:
                 )
                 self.attn_out_m_buf[0].copy_(ifa_out0.view(num_qo, head_dim))
 
-                # Streams 1..B-1: Fused AscendC BF16 2-bit Manhattan + Top-K + FP32 GQA Attention
+                # Streams 1..B-1: Fused AscendC BF16 (with optional Qwen3 QK-norm) 2-bit Manhattan + Top-K + FP32 GQA
+                qkn_w = getattr(attn, "_qk_norm_weight", None)
+                qkn_ptr = qkn_w.data_ptr() if qkn_w is not None else 0
+                qkn_eps = getattr(attn, "_qk_norm_eps", 1e-6)
                 for b in range(1, self.num_cfgs):
                     budget = self.configs[b]
                     tail_tile = self.tail_base_tiles[b]
-                    self.pta_bridge.pta_launch_adamas_sparse_sublayer_ex(
+                    self.pta_bridge.pta_launch_adamas_sparse_sublayer_qk(
                         self.dev_idx,
                         self.qkv_m_buf[b].data_ptr(),
                         cos_step.data_ptr(),
@@ -425,6 +458,7 @@ class MultiBudgetNpuRunner:
                         self.cand_d_buf.data_ptr(),
                         self.cand_i_buf.data_ptr(),
                         self.attn_out_m_buf[b].data_ptr(),
+                        qkn_ptr,
                         self.alloc_seq_len,
                         self.max_tiles,
                         budget,
@@ -432,6 +466,7 @@ class MultiBudgetNpuRunner:
                         1,  # include_cur = 1 (matches adamas_forward_4_51_0!)
                         1,  # is_bf16 = 1
                         self.scale,
+                        qkn_eps,
                     )
 
             attn_proj = F.linear(self.attn_out_m_buf.view(self.num_cfgs, 1, qo_dim), attn.o_proj.weight)
@@ -575,6 +610,11 @@ def main():
     parser.add_argument("--data_dir", type=str, default="/data/datasets/LongBench")
     parser.add_argument("--out_root", type=str, default="/data/Adamas/evaluation/LongBench/pred")
     parser.add_argument("--limit", type=int, default=None)
+    parser.add_argument(
+        "--thinking",
+        action="store_true",
+        help="Enable Qwen3 thinking mode (defaults to False / non-thinking, matching pred.py & pred_qwen3.py)",
+    )
     args = parser.parse_args()
 
     seed_everything(42)
@@ -617,18 +657,39 @@ def main():
 
         prompt_format = dataset2prompt[task]
         max_gen = dataset2maxlen[task]
+        is_qwen3 = "qwen3" in args.model.lower()
+        if is_qwen3 and args.thinking:
+            reasoning_tasks = {"gov_report", "multi_news", "qmsum", "lcc", "repobench-p", "qasper"}
+            max_gen = max(max_gen * 4, 512) if task in reasoning_tasks else max(max_gen * 4, 256)
         preds_per_cfg: Dict[Optional[int], List[dict]] = {c: [] for c in configs}
 
         pbar = tqdm(data, desc=f"{task} (n={len(data)})")
         for idx_s, json_obj in enumerate(pbar):
             prompt_ids, q_ids = prepare_longbench_inputs(
-                json_obj, tokenizer, prompt_format, max_length, task, args.model, device
+                json_obj,
+                tokenizer,
+                prompt_format,
+                max_length,
+                task,
+                args.model,
+                device,
+                enable_thinking=args.thinking,
+            )
+            assert q_ids.shape[1] + max_gen <= runner.TAIL_TILES_PER_CFG * TILE_N, (
+                f"q_len ({q_ids.shape[1]}) + max_gen ({max_gen}) exceeds tail capacity"
             )
             gen_lists = runner.generate_sample_all_configs(
                 prompt_ids, q_ids, max_gen=max_gen, eos_token_id=tokenizer.eos_token_id
             )
             for b_idx, cfg_val in enumerate(configs):
-                pred_str = tokenizer.decode(gen_lists[b_idx], skip_special_tokens=True)
+                gen_toks = gen_lists[b_idx]
+                if is_qwen3 and args.thinking:
+                    try:
+                        think_end = len(gen_toks) - gen_toks[::-1].index(151668)
+                    except ValueError:
+                        think_end = 0
+                    gen_toks = gen_toks[think_end:]
+                pred_str = tokenizer.decode(gen_toks, skip_special_tokens=True)
                 preds_per_cfg[cfg_val].append(
                     {
                         "pred": pred_str,

@@ -53,6 +53,30 @@ extern "C" void launch_adamas_sparse_sublayer_ex(
     float scale_val
 );
 
+extern "C" void launch_adamas_sparse_sublayer_qk(
+    void* stream,
+    void* qkv_gm,
+    void* cos_gm,
+    void* sin_gm,
+    void* q_rot_buf_gm,
+    void* kv_layer_gm,
+    void* kcode_gm,
+    void* static_tables_gm,
+    void* state_gm,
+    void* cand_d_gm,
+    void* cand_i_gm,
+    void* attn_out_gm,
+    void* qk_norm_gm,
+    uint32_t alloc_seq_len,
+    uint32_t max_tiles,
+    uint32_t budget,
+    uint32_t tail_base_tile,
+    uint32_t include_cur,
+    uint32_t is_bf16,
+    float scale_val,
+    float qk_norm_eps
+);
+
 extern "C" void launch_adamas_append_kcode(
     void* stream,
     void* k_rot_gm,
@@ -157,6 +181,58 @@ extern "C" void pta_launch_adamas_sparse_sublayer_ex(
             include_cur,
             is_bf16,
             scale_val
+        );
+        return 0;
+    });
+}
+
+extern "C" void pta_launch_adamas_sparse_sublayer_qk(
+    int32_t device_idx,
+    void* qkv_gm,
+    void* cos_gm,
+    void* sin_gm,
+    void* q_rot_buf_gm,
+    void* kv_layer_gm,
+    void* kcode_gm,
+    void* static_tables_gm,
+    void* state_gm,
+    void* cand_d_gm,
+    void* cand_i_gm,
+    void* attn_out_gm,
+    void* qk_norm_gm,
+    uint32_t alloc_seq_len,
+    uint32_t max_tiles,
+    uint32_t budget,
+    uint32_t tail_base_tile,
+    uint32_t include_cur,
+    uint32_t is_bf16,
+    float scale_val,
+    float qk_norm_eps
+) {
+    auto acl_stream = c10_npu::getCurrentNPUStream(device_idx).stream(false);
+    at_npu::native::OpCommand::RunOpApiV2("AdamasSparseSublayerQK", [=]() -> int {
+        launch_adamas_sparse_sublayer_qk(
+            acl_stream,
+            qkv_gm,
+            cos_gm,
+            sin_gm,
+            q_rot_buf_gm,
+            kv_layer_gm,
+            kcode_gm,
+            static_tables_gm,
+            state_gm,
+            cand_d_gm,
+            cand_i_gm,
+            attn_out_gm,
+            qk_norm_gm,
+            alloc_seq_len,
+            max_tiles,
+            budget,
+            tail_base_tile,
+            include_cur,
+            is_bf16,
+            scale_val,
+            qk_norm_eps
         );
         return 0;
     });

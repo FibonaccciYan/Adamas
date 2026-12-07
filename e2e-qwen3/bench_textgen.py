@@ -5,13 +5,19 @@ from pathlib import Path
 
 import numpy as np
 import torch
+try:
+    import torch_npu  # noqa: F401
+except ImportError:
+    pass
 from tqdm.auto import tqdm
-from transformers import Qwen3ForCausalLM
+from transformers import Qwen3ForCausalLM as _HFQwen3ForCausalLM
+from transformers.models.qwen3.modeling_qwen3 import Qwen3RMSNorm
 
 import adamas.utils
 import faster_hadamard_transform
+from adamas import Qwen3ForCausalLM as AdamasQwen3ForCausalLM
+from adamas.npu_backend import empty_cache, is_npu_available, synchronize
 from adamas.utils.controller import InferenceController
-from transformers.models.qwen3.modeling_qwen3 import Qwen3RMSNorm
 
 
 def adamas_rms_norm(self, hidden_states):
@@ -146,7 +152,7 @@ def enable_adamas(model, page_size, max_seq_len, token_budget, dtype, device):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument(
-        "--model_path", default="/data1/model/qwen/Qwen/Qwen3-8B"
+        "--model_path", default="/data/models/Qwen3-8B"
     )
     parser.add_argument("--context_len", type=int, default=2 * 1024)
     parser.add_argument("--decode_len", type=int, default=256)
@@ -160,22 +166,38 @@ def main():
     )
     args = parser.parse_args()
 
-    device = torch.device("cuda:0")
+    use_npu = is_npu_available()
+    device = torch.device("npu:0" if use_npu else "cuda:0")
     dtype = torch.float16
     torch.set_default_dtype(dtype)
-    model = Qwen3ForCausalLM.from_pretrained(
-        args.model_path,
-        device_map=device,
-        torch_dtype=dtype,
-    ).eval()
-    enable_adamas(
-        model,
-        page_size=args.page_size,
-        max_seq_len=args.context_len + args.decode_len + 512,
-        token_budget=args.token_budget,
-        dtype=dtype,
-        device=device,
-    )
+    max_seq_len = args.context_len + args.decode_len + 512
+
+    if use_npu:
+        model = AdamasQwen3ForCausalLM.from_pretrained(
+            args.model_path,
+            torch_dtype=dtype,
+        ).to(device).eval()
+        model.Adamas_init(
+            page_size=args.page_size,
+            max_seq_len=max_seq_len,
+            token_budget=args.token_budget,
+            dtype=dtype,
+            device=device,
+        )
+    else:
+        model = _HFQwen3ForCausalLM.from_pretrained(
+            args.model_path,
+            device_map=device,
+            torch_dtype=dtype,
+        ).eval()
+        enable_adamas(
+            model,
+            page_size=args.page_size,
+            max_seq_len=max_seq_len,
+            token_budget=args.token_budget,
+            dtype=dtype,
+            device=device,
+        )
 
     hidden_size = model.config.hidden_size
 
@@ -183,34 +205,41 @@ def main():
         1, args.context_len, hidden_size, dtype=dtype, device=device
     )
     model.model(inputs_embeds=hidden_states)
+    decode_step = torch.randn(1, 1, hidden_size, dtype=dtype, device=device)
+    model.model(inputs_embeds=decode_step)
+    synchronize(device)
     model.adamas_clear()
 
     prefill_latency = []
     decode_latency = []
     for _ in tqdm(range(args.iteration)):
-        torch.cuda.empty_cache()
+        empty_cache()
 
-        torch.cuda.synchronize()
+        synchronize(device)
         start = time.perf_counter()
         hidden_states = torch.randn(
             1, args.context_len, hidden_size, dtype=dtype, device=device
         )
         model.model(inputs_embeds=hidden_states)
-        torch.cuda.synchronize()
+        synchronize(device)
         prefill_latency.append(time.perf_counter() - start)
 
         for _ in range(args.decode_len):
-            torch.cuda.synchronize()
+            synchronize(device)
             start = time.perf_counter()
             hidden_states = torch.randn(
                 1, 1, hidden_size, dtype=dtype, device=device
             )
             model.model(inputs_embeds=hidden_states)
-            torch.cuda.synchronize()
+            synchronize(device)
             decode_latency.append(time.perf_counter() - start)
 
         model.adamas_clear()
-    peak_memory_gib = torch.cuda.max_memory_allocated(device) / 1024**3
+
+    if use_npu:
+        peak_memory_gib = torch.npu.max_memory_allocated(device) / 1024**3
+    else:
+        peak_memory_gib = torch.cuda.max_memory_allocated(device) / 1024**3
 
     result = (
         f"{args.page_size},{args.token_budget},{args.context_len},"

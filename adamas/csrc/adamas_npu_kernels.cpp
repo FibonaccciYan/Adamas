@@ -49,12 +49,14 @@ __aicore__ inline void adamas_2bit_stage1_impl(
     GM_ADDR state_gm,         // [4] int64_t: [cur_pos] or [prefill_len, cur_step, ...]
     GM_ADDR cand_d_gm,        // [48, cand_stride] half
     GM_ADDR cand_i_gm,        // [48, cand_stride] int32_t
+    GM_ADDR qk_norm_gm,       // nullptr (Llama) or [256] T = [q_norm(128), k_norm(128)] (Qwen3)
     uint32_t alloc_seq_len,
     uint32_t max_tiles,
     uint32_t cand_stride,     // multiple of 64 in [64 .. 4096]
     uint32_t target_k,        // budget - 1 (include_cur==0) or budget (include_cur==1)
     uint32_t tail_base_tile,  // 0 for contiguous mode, >0 for virtual-tail mode
-    uint32_t include_cur      // 0 or 1
+    uint32_t include_cur,     // 0 or 1
+    float qk_norm_eps         // RMSNorm epsilon (e.g. 1e-6f for Qwen3)
 ) {
     uint32_t bid = GetBlockIdx();
     if (bid >= 48) return;
@@ -102,6 +104,11 @@ __aicore__ inline void adamas_2bit_stage1_impl(
     DataCopy(pos_ub,     pos_g, 4);
     DataCopy(qkv_t[512], qkv_g[(32 + h) * 128], 128);
     DataCopy(qkv_t[640], qkv_g[(40 + h) * 128], 128);
+    if (qk_norm_gm != nullptr) {
+        GlobalTensor<T> qkn_g;
+        qkn_g.SetGlobalBuffer((__gm__ T*)qk_norm_gm, 256);
+        DataCopy(hqk_t[0], qkn_g, 256);
+    }
     PipeBarrier<PIPE_ALL>();
 
     __ubuf__ int64_t* state_ptr = (__ubuf__ int64_t*)pos_ub.GetPhyAddr();
@@ -155,6 +162,51 @@ __aicore__ inline void adamas_2bit_stage1_impl(
     Cast(x_f32, qkv_t[0], RoundMode::CAST_NONE, n_elems);
     Cast(cs_f32, qkv_t[768], RoundMode::CAST_NONE, 256);
     PipeBarrier<PIPE_V>();
+
+    if (qk_norm_gm != nullptr) {
+        Cast(t1_f32, hqk_t[0], RoundMode::CAST_NONE, 256);
+        Mul(t0_f32, x_f32, x_f32, n_elems);
+        PipeBarrier<PIPE_V>();
+        BinaryRepeatParams redP = {1, 1, 1, 16, 16, 16};
+        Add(t0_f32[0], t0_f32[0], t0_f32[64], 64, n_qk, redP);
+        PipeBarrier<PIPE_V>();
+        Add(t0_f32[0], t0_f32[0], t0_f32[32], 32, n_qk, redP);
+        PipeBarrier<PIPE_V>();
+        Add(t0_f32[0], t0_f32[0], t0_f32[16], 16, n_qk, redP);
+        PipeBarrier<PIPE_V>();
+        Add(t0_f32[0], t0_f32[0], t0_f32[8],  8,  n_qk, redP);
+        PipeBarrier<PIPE_ALL>();
+
+        __ubuf__ float* p_red = (__ubuf__ float*)t0_f32.GetPhyAddr();
+        for (uint32_t j = 0; j < n_qk; ++j) {
+            __ubuf__ float* pj = p_red + j * 128;
+            float s = ((pj[0] + pj[4]) + (pj[1] + pj[5])) + ((pj[2] + pj[6]) + (pj[3] + pj[7]));
+            p_red[j] = s * (1.0f / 128.0f) + qk_norm_eps;
+        }
+        for (uint32_t j = n_qk; j < 8; ++j) {
+            p_red[j] = 1.0f;
+        }
+        PipeBarrier<PIPE_ALL>();
+        Sqrt(t0_f32[0], t0_f32[0], 8);
+        PipeBarrier<PIPE_ALL>();
+        for (uint32_t j = 0; j < n_qk; ++j) {
+            float rstd = 1.0f / p_red[j];
+            Muls(x_f32[j * 128], x_f32[j * 128], rstd, 128);
+        }
+        PipeBarrier<PIPE_V>();
+
+        BinaryRepeatParams qnMulP = {1, 1, 1, 16, 16, 0};
+        Mul(x_f32[0],  x_f32[0],  t1_f32[0],  64, 4, qnMulP);
+        Mul(x_f32[64], x_f32[64], t1_f32[64], 64, 4, qnMulP);
+        if (n_qk == 5) {
+            Mul(x_f32[512], x_f32[512], t1_f32[128], 128);
+        }
+        PipeBarrier<PIPE_V>();
+        Cast(qkv_t[0], x_f32, RoundMode::CAST_RINT, n_elems);
+        PipeBarrier<PIPE_V>();
+        Cast(x_f32, qkv_t[0], RoundMode::CAST_NONE, n_elems);
+        PipeBarrier<PIPE_V>();
+    }
 
     BinaryRepeatParams ropeMulP = {1, 1, 1, 16, 16, 0};
     BinaryRepeatParams ropeAddP = {1, 1, 1, 16, 16, 16};
@@ -780,15 +832,15 @@ __aicore__ inline void adamas_merge_and_gqa_attn_impl(
 extern "C" __global__ __aicore__ void adamas_2bit_fused_stage1_fp16(
     GM_ADDR qkv_gm, GM_ADDR cos_gm, GM_ADDR sin_gm, GM_ADDR q_rot_out_gm,
     GM_ADDR kv_layer_gm, GM_ADDR kcode_gm, GM_ADDR static_tables_gm, GM_ADDR state_gm,
-    GM_ADDR cand_d_gm, GM_ADDR cand_i_gm,
+    GM_ADDR cand_d_gm, GM_ADDR cand_i_gm, GM_ADDR qk_norm_gm,
     uint32_t alloc_seq_len, uint32_t max_tiles, uint32_t cand_stride,
-    uint32_t target_k, uint32_t tail_base_tile, uint32_t include_cur
+    uint32_t target_k, uint32_t tail_base_tile, uint32_t include_cur, float qk_norm_eps
 ) {
     KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
     adamas_2bit_stage1_impl<half>(
         qkv_gm, cos_gm, sin_gm, q_rot_out_gm, kv_layer_gm, kcode_gm,
-        static_tables_gm, state_gm, cand_d_gm, cand_i_gm,
-        alloc_seq_len, max_tiles, cand_stride, target_k, tail_base_tile, include_cur
+        static_tables_gm, state_gm, cand_d_gm, cand_i_gm, qk_norm_gm,
+        alloc_seq_len, max_tiles, cand_stride, target_k, tail_base_tile, include_cur, qk_norm_eps
     );
 }
 
@@ -808,15 +860,15 @@ extern "C" __global__ __aicore__ void adamas_merge_and_gqa_attn_fp16(
 extern "C" __global__ __aicore__ void adamas_2bit_fused_stage1_bf16(
     GM_ADDR qkv_gm, GM_ADDR cos_gm, GM_ADDR sin_gm, GM_ADDR q_rot_out_gm,
     GM_ADDR kv_layer_gm, GM_ADDR kcode_gm, GM_ADDR static_tables_gm, GM_ADDR state_gm,
-    GM_ADDR cand_d_gm, GM_ADDR cand_i_gm,
+    GM_ADDR cand_d_gm, GM_ADDR cand_i_gm, GM_ADDR qk_norm_gm,
     uint32_t alloc_seq_len, uint32_t max_tiles, uint32_t cand_stride,
-    uint32_t target_k, uint32_t tail_base_tile, uint32_t include_cur
+    uint32_t target_k, uint32_t tail_base_tile, uint32_t include_cur, float qk_norm_eps
 ) {
     KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
     adamas_2bit_stage1_impl<bfloat16_t>(
         qkv_gm, cos_gm, sin_gm, q_rot_out_gm, kv_layer_gm, kcode_gm,
-        static_tables_gm, state_gm, cand_d_gm, cand_i_gm,
-        alloc_seq_len, max_tiles, cand_stride, target_k, tail_base_tile, include_cur
+        static_tables_gm, state_gm, cand_d_gm, cand_i_gm, qk_norm_gm,
+        alloc_seq_len, max_tiles, cand_stride, target_k, tail_base_tile, include_cur, qk_norm_eps
     );
 }
 
@@ -946,6 +998,60 @@ static inline uint32_t compute_cand_stride(uint32_t budget) {
     return (s > MAX_BUDGET) ? MAX_BUDGET : s;
 }
 
+extern "C" void launch_adamas_sparse_sublayer_qk(
+    void* stream,
+    void* qkv_gm,
+    void* cos_gm,
+    void* sin_gm,
+    void* q_rot_buf_gm,
+    void* kv_layer_gm,
+    void* kcode_gm,
+    void* static_tables_gm,
+    void* state_gm,
+    void* cand_d_gm,
+    void* cand_i_gm,
+    void* attn_out_gm,
+    void* qk_norm_gm,
+    uint32_t alloc_seq_len,
+    uint32_t max_tiles,
+    uint32_t budget,
+    uint32_t tail_base_tile,
+    uint32_t include_cur,
+    uint32_t is_bf16,
+    float scale_val,
+    float qk_norm_eps
+) {
+    uint32_t cand_stride = compute_cand_stride(budget);
+    uint32_t target_k = include_cur ? budget : (budget - 1u);
+    if (is_bf16) {
+        adamas_2bit_fused_stage1_bf16<<<48, nullptr, stream>>>(
+            (uint8_t*)qkv_gm, (uint8_t*)cos_gm, (uint8_t*)sin_gm,
+            (uint8_t*)q_rot_buf_gm, (uint8_t*)kv_layer_gm, (uint8_t*)kcode_gm,
+            (uint8_t*)static_tables_gm, (uint8_t*)state_gm,
+            (uint8_t*)cand_d_gm, (uint8_t*)cand_i_gm, (uint8_t*)qk_norm_gm,
+            alloc_seq_len, max_tiles, cand_stride, target_k, tail_base_tile, include_cur, qk_norm_eps
+        );
+        adamas_merge_and_gqa_attn_bf16<<<32, nullptr, stream>>>(
+            (uint8_t*)q_rot_buf_gm, (uint8_t*)cand_d_gm, (uint8_t*)cand_i_gm,
+            (uint8_t*)kv_layer_gm, (uint8_t*)state_gm, (uint8_t*)attn_out_gm,
+            alloc_seq_len, cand_stride, budget, tail_base_tile, include_cur, scale_val
+        );
+    } else {
+        adamas_2bit_fused_stage1_fp16<<<48, nullptr, stream>>>(
+            (uint8_t*)qkv_gm, (uint8_t*)cos_gm, (uint8_t*)sin_gm,
+            (uint8_t*)q_rot_buf_gm, (uint8_t*)kv_layer_gm, (uint8_t*)kcode_gm,
+            (uint8_t*)static_tables_gm, (uint8_t*)state_gm,
+            (uint8_t*)cand_d_gm, (uint8_t*)cand_i_gm, (uint8_t*)qk_norm_gm,
+            alloc_seq_len, max_tiles, cand_stride, target_k, tail_base_tile, include_cur, qk_norm_eps
+        );
+        adamas_merge_and_gqa_attn_fp16<<<32, nullptr, stream>>>(
+            (uint8_t*)q_rot_buf_gm, (uint8_t*)cand_d_gm, (uint8_t*)cand_i_gm,
+            (uint8_t*)kv_layer_gm, (uint8_t*)state_gm, (uint8_t*)attn_out_gm,
+            alloc_seq_len, cand_stride, budget, tail_base_tile, include_cur, scale_val
+        );
+    }
+}
+
 extern "C" void launch_adamas_sparse_sublayer(
     void* stream,
     void* qkv_gm,
@@ -964,18 +1070,10 @@ extern "C" void launch_adamas_sparse_sublayer(
     uint32_t budget,
     float scale_val
 ) {
-    uint32_t cand_stride = compute_cand_stride(budget);
-    adamas_2bit_fused_stage1_fp16<<<48, nullptr, stream>>>(
-        (uint8_t*)qkv_gm, (uint8_t*)cos_gm, (uint8_t*)sin_gm,
-        (uint8_t*)q_rot_buf_gm, (uint8_t*)kv_layer_gm, (uint8_t*)kcode_gm,
-        (uint8_t*)static_tables_gm, (uint8_t*)pos_gm,
-        (uint8_t*)cand_d_gm, (uint8_t*)cand_i_gm,
-        alloc_seq_len, max_tiles, cand_stride, budget - 1u, 0u, 0u
-    );
-    adamas_merge_and_gqa_attn_fp16<<<32, nullptr, stream>>>(
-        (uint8_t*)q_rot_buf_gm, (uint8_t*)cand_d_gm, (uint8_t*)cand_i_gm,
-        (uint8_t*)kv_layer_gm, (uint8_t*)pos_gm, (uint8_t*)attn_out_gm,
-        alloc_seq_len, cand_stride, budget, 0u, 0u, scale_val
+    launch_adamas_sparse_sublayer_qk(
+        stream, qkv_gm, cos_gm, sin_gm, q_rot_buf_gm, kv_layer_gm, kcode_gm,
+        static_tables_gm, pos_gm, cand_d_gm, cand_i_gm, attn_out_gm, nullptr,
+        alloc_seq_len, max_tiles, budget, 0u, 0u, 0u, scale_val, 1e-6f
     );
 }
 
@@ -1000,35 +1098,11 @@ extern "C" void launch_adamas_sparse_sublayer_ex(
     uint32_t is_bf16,
     float scale_val
 ) {
-    uint32_t cand_stride = compute_cand_stride(budget);
-    uint32_t target_k = include_cur ? budget : (budget - 1u);
-    if (is_bf16) {
-        adamas_2bit_fused_stage1_bf16<<<48, nullptr, stream>>>(
-            (uint8_t*)qkv_gm, (uint8_t*)cos_gm, (uint8_t*)sin_gm,
-            (uint8_t*)q_rot_buf_gm, (uint8_t*)kv_layer_gm, (uint8_t*)kcode_gm,
-            (uint8_t*)static_tables_gm, (uint8_t*)state_gm,
-            (uint8_t*)cand_d_gm, (uint8_t*)cand_i_gm,
-            alloc_seq_len, max_tiles, cand_stride, target_k, tail_base_tile, include_cur
-        );
-        adamas_merge_and_gqa_attn_bf16<<<32, nullptr, stream>>>(
-            (uint8_t*)q_rot_buf_gm, (uint8_t*)cand_d_gm, (uint8_t*)cand_i_gm,
-            (uint8_t*)kv_layer_gm, (uint8_t*)state_gm, (uint8_t*)attn_out_gm,
-            alloc_seq_len, cand_stride, budget, tail_base_tile, include_cur, scale_val
-        );
-    } else {
-        adamas_2bit_fused_stage1_fp16<<<48, nullptr, stream>>>(
-            (uint8_t*)qkv_gm, (uint8_t*)cos_gm, (uint8_t*)sin_gm,
-            (uint8_t*)q_rot_buf_gm, (uint8_t*)kv_layer_gm, (uint8_t*)kcode_gm,
-            (uint8_t*)static_tables_gm, (uint8_t*)state_gm,
-            (uint8_t*)cand_d_gm, (uint8_t*)cand_i_gm,
-            alloc_seq_len, max_tiles, cand_stride, target_k, tail_base_tile, include_cur
-        );
-        adamas_merge_and_gqa_attn_fp16<<<32, nullptr, stream>>>(
-            (uint8_t*)q_rot_buf_gm, (uint8_t*)cand_d_gm, (uint8_t*)cand_i_gm,
-            (uint8_t*)kv_layer_gm, (uint8_t*)state_gm, (uint8_t*)attn_out_gm,
-            alloc_seq_len, cand_stride, budget, tail_base_tile, include_cur, scale_val
-        );
-    }
+    launch_adamas_sparse_sublayer_qk(
+        stream, qkv_gm, cos_gm, sin_gm, q_rot_buf_gm, kv_layer_gm, kcode_gm,
+        static_tables_gm, state_gm, cand_d_gm, cand_i_gm, attn_out_gm, nullptr,
+        alloc_seq_len, max_tiles, budget, tail_base_tile, include_cur, is_bf16, scale_val, 1e-6f
+    );
 }
 
 extern "C" void launch_adamas_append_kcode(

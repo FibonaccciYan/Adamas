@@ -12,8 +12,9 @@ try:
 except ImportError:
     pass
 from tqdm.auto import tqdm
+from transformers import AutoConfig
 
-from adamas import LlamaForCausalLM
+from adamas import LlamaForCausalLM, Qwen3ForCausalLM
 from adamas.npu_backend import is_npu_available, synchronize, empty_cache
 
 DEFAULT_DEVICE = "npu:0" if is_npu_available() else "cuda:0"
@@ -30,6 +31,9 @@ MODEL_CFGS = {
     "Llama-3.1-8B-Instruct": ModelConfig(
         model_path="/data/models/Meta-Llama-3.1-8B-Instruct"
     ),
+    "Qwen3-8B": ModelConfig(
+        model_path="/data/models/Qwen3-8B"
+    ),
     "longchat-7b-v1.5-32k": ModelConfig(
         model_path="/data0/ysy/models/lmsys/longchat-7b-v1.5-32k"
     ),
@@ -40,7 +44,9 @@ def load_model(model_cfg: ModelConfig):
     device = torch.device(model_cfg.device)
     dtype = getattr(torch, model_cfg.dtype)
     torch.set_default_dtype(dtype)
-    model = LlamaForCausalLM.from_pretrained(
+    hf_cfg = AutoConfig.from_pretrained(model_cfg.model_path)
+    cls = Qwen3ForCausalLM if getattr(hf_cfg, "model_type", "") == "qwen3" else LlamaForCausalLM
+    model = cls.from_pretrained(
         model_cfg.model_path,
         torch_dtype=dtype,
     ).to(device).eval()
